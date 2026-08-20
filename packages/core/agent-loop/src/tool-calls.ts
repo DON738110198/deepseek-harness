@@ -6,8 +6,9 @@
  * and drains started calls.
  *
  * Abort records synthetic error results for skipped calls so replay stays
- * valid. A terminal scheduler failure preserves already-recorded `tool/call`
- * events without fabricating results.
+ * valid. A terminal scheduler failure also closes every recorded `tool/call`:
+ * calls that never reached dispatch are retryable, while dispatched calls are
+ * reported with an unknown outcome.
  * @module dsh-agent-loop/tool-calls
  */
 
@@ -44,8 +45,8 @@ interface GroupOutcome {
  * the signal still aborted after accepting started-call context through the
  * caller-supplied acceptor (the machine stages it in its next-step inbox for the
  * step boundary). An internal scheduler failure stops new dispatches, drains
- * already-started dispatches, and rejects with the first failure without
- * fabricating tool results.
+ * already-started dispatches, closes their recorded calls with conservative
+ * synthetic results, and rejects with the first failure.
  * The committed step's AgentLoop driver boundary supplies the initiating Agent
  * that becomes each explicit {@link ToolExecutionInput.agent}.
  *
@@ -115,8 +116,8 @@ function parseArguments(raw: string): unknown {
  * drain and remains for the caller's next barrier. Results and contexts commit
  * in model order. Abort stops starts, drains and commits started calls, accepts
  * their contexts into the owning batch, records results for skipped calls, and
- * returns an aborted outcome. Scheduler failure drains dispatches without
- * committing synthetic recovery results.
+ * returns an aborted outcome. Scheduler failure drains dispatches and commits
+ * synthetic results for recorded calls that lack a durable result.
  */
 async function runGroup(
   ctx: Context,
@@ -132,6 +133,7 @@ async function runGroup(
   const slots: (Slot | undefined)[] = group.map(() => undefined)
   // Started slots retain their `tool/call` seq so the result can cite it.
   const callSeqs: number[] = group.map(() => -1)
+  const dispatchStarted: boolean[] = group.map(() => false)
   let nextToStart = 0
   let committed = 0
   let started = 0
@@ -170,6 +172,7 @@ async function runGroup(
     throwSchedulerFailure()
     switch (prepared.kind) {
       case 'dispatch': {
+        dispatchStarted[index] = true
         const promise = ctx.tools[TOOL_RUNTIME_SCHEDULER].dispatch(prepared.exec).then(
           (outcome) => {
             slots[index] = { exec: prepared.exec, result: outcome.result, needsPost: outcome.kind === 'post-result' }
@@ -231,6 +234,20 @@ async function runGroup(
   } catch (error: unknown) {
     schedulerFailure ??= { error }
     await Promise.allSettled(inFlight.values())
+    // Never leave a provider-visible assistant tool request unmatched. Results
+    // already committed remain exact; every other recorded call is closed
+    // conservatively without rerunning finalizers or dispatch.
+    for (; committed < started; committed++) {
+      const index = committed
+      // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded by `started`
+      const call = group[index]!
+      // oxlint-disable-next-line typescript/no-non-null-assertion -- every started call records its seq first
+      const callSeq = callSeqs[index]!
+      appendSchedulerFailureToolResult(
+        session, turn, step, call.block, callSeq,
+        dispatchStarted[index] === true || slots[index] !== undefined,
+      )
+    }
     throw schedulerFailure.error
   }
 
@@ -254,6 +271,30 @@ function appendSkippedToolCall(session: Session, turn: number, step: number, blo
     error: {
       message: 'tool call aborted before dispatch',
       info: { name: 'AbortError', code: TOOL_ABORTED_BEFORE_DISPATCH },
+    },
+  }, callSeq)
+}
+
+/** Close a recorded call after an internal scheduler failure without guessing its outcome. */
+function appendSchedulerFailureToolResult(
+  session: Session,
+  turn: number,
+  step: number,
+  block: ToolCallBlock,
+  callSeq: number,
+  outcomeUnknown: boolean,
+): void {
+  const message = outcomeUnknown
+    ? 'The tool call was dispatched, but the internal scheduler failed before its result was durably committed. Its outcome is unknown. Verify external state before retrying any operation that may have side effects.'
+    : 'The tool call was recorded but was not dispatched because the internal scheduler failed. Retry it if it is still needed.'
+  appendToolResult(session, turn, step, block, {
+    content: [{ type: 'text', text: message }],
+    isError: true,
+    error: {
+      message,
+      info: outcomeUnknown
+        ? { name: 'ToolSchedulerOutcomeUnknownError', code: 'TOOL_SCHEDULER_OUTCOME_UNKNOWN' }
+        : { name: 'ToolSchedulerError', code: 'TOOL_SCHEDULER_FAILED_BEFORE_DISPATCH' },
     },
   }, callSeq)
 }

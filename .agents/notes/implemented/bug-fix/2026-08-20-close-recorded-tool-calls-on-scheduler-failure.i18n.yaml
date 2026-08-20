@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-20-close-recorded-tool-calls-on-scheduler-failure.md
+2026-08-20-close-recorded-tool-calls-on-scheduler-failure.md: d5f65f7d78a413c0a0bee69172f2138974f49136
+2026-08-20-close-recorded-tool-calls-on-scheduler-failure.zh.md: 15cc9cfb5d5723cdab395000fff059334adb663a

@@ -69,7 +69,7 @@ After `agent/request` returns a provider/model call config, the loop asks `ctx.l
 
 Plugin failure ends the current turn, not the loop. Final adapter selection, dispatch, and iteration failures arrive from `ctx.llm` as terminal error or aborted finishes and enter `agent/request-error`; middleware, result processing, tools, and other extension failures remain thrown and close directly. Recovery receives request coordinates, immutable provider facts, the immutable retry policy captured by the prepared adapter registration, and the turn signal; the policy is absent when middleware owns an unprepared route. A handling listener returns `{ kind: 'retry' }`; an unhandled failure is terminal. AgentLoop owns one cancellation signal for the current admission or turn. An effective `cancel(cause)` clears pending work unless `keepInbox` is set and cooperatively aborts that signal; idle cancellation is a no-op. Waking input that lands after the abort fires but before the activity converges to idle is latched (`wakeRequested`) and replayed at the driver's own convergence boundary, so it runs without a further waking send; a `disposed` cancel never latches, and a wake submitted while already idle always opens its turn boundary (status shows a transient `idle → running → idle` pair even when the message was cleared). Durable `turn/end` records `aborted` for `user` and `parent`, while disposal records `disposed`; undispatched model tool calls receive synthetic `tool/call` and `ABORTED_BEFORE_DISPATCH` result pairs. The cancellation cause changes reporting, not how result context finalized after cancellation is handled. Disposal waits for signal-ignoring work before registry removal. The [explicit-cancellation decision](../../../.agents/notes/implemented/architecture/2026-07-16-explicit-turn-cancellation.md) and the [cancel-convergence wake latch](../../../.agents/notes/implemented/bug-fix/2026-08-07-cancel-convergence-wake-latch.md) own the lifecycle and race contract.
 
-Within a step, exclusive calls form barriers; parallel-safe calls use a bounded rolling pool and are reclassified before start. Only dispatch/body overlaps. Policy, durable results, and result context remain model-ordered. Abort stops new calls, drains started results, and retains their finalized result context without distinguishing the cancellation cause. An internal scheduler failure stops new dispatches, waits for already-started dispatches, and reaches the turn error boundary without fabricating tool results.
+Within a step, exclusive calls form barriers; parallel-safe calls use a bounded rolling pool and are reclassified before start. Only dispatch/body overlaps. Policy, durable results, and result context remain model-ordered. Abort stops new calls, drains started results, and retains their finalized result context without distinguishing the cancellation cause. An internal scheduler failure stops new dispatches, waits for already-started dispatches, and closes every recorded call with a conservative synthetic error result before reaching the turn error boundary.
 
 ### What belongs to plugins
 
@@ -125,6 +125,20 @@ One fixed error result per skipped call remains in history until compaction shad
 #### KV Cache effect
 
 Append-only; each synthetic result follows the reusable request prefix and does not invalidate existing KV-cache entries.
+
+### Recorded calls after scheduler failure
+
+#### What the model sees
+
+Every durable `tool/call` remains paired. A call that never reached dispatch receives `TOOL_SCHEDULER_FAILED_BEFORE_DISPATCH` and may be retried if still needed. A dispatched call whose result was not durably committed receives `TOOL_SCHEDULER_OUTCOME_UNKNOWN`; the model is told to verify external state before retrying an operation that may have side effects. The original scheduler failure still closes the turn.
+
+#### Token effect
+
+One fixed error result per uncommitted recorded call remains in history until compaction shadows it.
+
+#### KV Cache effect
+
+Append-only; the synthetic results preserve the existing request prefix and provider-valid tool-call pairing.
 
 ## Known Limitations and Deferred Work
 

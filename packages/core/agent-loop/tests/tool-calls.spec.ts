@@ -631,6 +631,34 @@ describe('tool-call scheduler: abort handling', () => {
 })
 
 describe('tool-call scheduler: failure quiescence', () => {
+  it('pairs a recorded tool call when scheduler prepare fails before dispatch', async () => {
+    const adapter = new MockAdapter([
+      multiCall([{ id: 'c1', name: 'p', args: { id: '1' } }]),
+    ])
+    const ctx = await harness(adapter)
+    const gated = gatedParallelTool('p')
+    ctx.tools.register(gated.tool)
+    const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER]
+    const prepareError = new Error('prepare exploded')
+    scheduler.prepare = async () => { throw prepareError }
+    const agent = ctx.agentLoop.create(SessionId('prepare-failure'), { provider: 'mock', model: 'mock' })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(gated.started).toEqual([])
+    expect(events(agent).filter(event => event.type === 'tool/call')).toHaveLength(1)
+    expect(events(agent).filter(event => event.type === 'tool/result')).toMatchObject([{
+      data: {
+        message: { source: { kind: 'tool', callId: CallId('c1') }, content: [{ isError: true }] },
+        error: { name: 'ToolSchedulerError', code: 'TOOL_SCHEDULER_FAILED_BEFORE_DISPATCH' },
+      },
+    }])
+    expect(events(agent).findLast(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'error', error: { message: prepareError.message, code: 'UNKNOWN' } } },
+    })
+  })
+
   it('stops new dispatches and drains started bodies before surfacing the first failure', async () => {
     const adapter = new MockAdapter([
       multiCall([
@@ -684,6 +712,27 @@ describe('tool-call scheduler: failure quiescence', () => {
     expect(idleBeforeDrain).toBe(false)
     expect(turnEndBeforeDrain).toBeUndefined()
     expect(gated.pending()).toEqual([])
+    expect(events(agent).filter(event => event.type === 'tool/call')).toHaveLength(3)
+    expect(events(agent).filter(event => event.type === 'tool/result')).toMatchObject([
+      {
+        data: {
+          message: { source: { kind: 'tool', callId: CallId('c1') }, content: [{ isError: true }] },
+          error: { name: 'ToolSchedulerOutcomeUnknownError', code: 'TOOL_SCHEDULER_OUTCOME_UNKNOWN' },
+        },
+      },
+      {
+        data: {
+          message: { source: { kind: 'tool', callId: CallId('c2') }, content: [{ isError: true }] },
+          error: { name: 'ToolSchedulerOutcomeUnknownError', code: 'TOOL_SCHEDULER_OUTCOME_UNKNOWN' },
+        },
+      },
+      {
+        data: {
+          message: { source: { kind: 'tool', callId: CallId('c3') }, content: [{ isError: true }] },
+          error: { name: 'ToolSchedulerError', code: 'TOOL_SCHEDULER_FAILED_BEFORE_DISPATCH' },
+        },
+      },
+    ])
     expect(events(agent).findLast(event => event.type === 'turn/end')).toMatchObject({
       data: { reason: { kind: 'error', error: { message: schedulerError.message, code: 'UNKNOWN' } } },
     })
